@@ -6132,34 +6132,59 @@ def _make_fill_op(size, val, name):
     return fill
 
 
+def _fill_value_dtype(context, node, inputs, dtype_index, default):
+    """
+    Return the numpy type of the value a torch fill op (``full``, ``new_zeros``, ...)
+    produces.
+
+    TorchScript passes ``dtype`` as the positional input at ``dtype_index``, and
+    torch.export passes it as a keyword. It is either a torch.dtype or the integer
+    that maps to one. When it is missing or None, the op produces ``default``.
+
+    The Core ML ``fill`` op supports fp16, fp32, int32 and bool values, so any other
+    integer becomes int32 and fp64 becomes fp32.
+    """
+    dtype = inputs[dtype_index] if len(inputs) > dtype_index else None
+    if dtype is None:
+        dtype = _get_kwinputs(context, node, "dtype", default=[None])[0]
+    if isinstance(dtype, Var):
+        dtype = dtype.val
+
+    if dtype is None:
+        dtype = default
+    elif isinstance(dtype, torch.dtype):
+        dtype = NUM_TO_NUMPY_DTYPE[TORCH_DTYPE_TO_NUM[dtype]]
+    elif isinstance(dtype, (int, np.generic)):
+        dtype = NUM_TO_NUMPY_DTYPE[int(dtype)]
+    else:
+        raise ValueError(f"unsupported type {type(dtype)}.")
+
+    dtype = np.dtype(dtype).type
+    if dtype == np.bool_ or dtype == np.float16:
+        return dtype
+    if np.issubdtype(dtype, np.integer):
+        return np.int32
+    return np.float32
+
+
 @register_torch_op
 def full(context, node):
     inputs = _get_inputs(context, node, min_expected=2)
 
     size = inputs[0]
+    val = inputs[1].val
 
-    # dtype could be torch.dtype or an integer that maps to a numpy.dtype
-    dtype = None
-    if len(inputs) < 3 or inputs[2] is None:
-        dtype = _get_kwinputs(context, node, "dtype", default=[np.float32])[0]
-        if isinstance(dtype, Var):
-            dtype = dtype.val
-        if isinstance(dtype, (int, np.integer)):
-            dtype = NUM_TO_NUMPY_DTYPE[dtype]
-    elif isinstance(inputs[2].val, torch.dtype):
-        dtype = NUM_TO_NUMPY_DTYPE[TORCH_DTYPE_TO_NUM[inputs[2].val]]
-    elif isinstance(inputs[2].val, (int, np.generic)):
-        dtype = NUM_TO_NUMPY_DTYPE[inputs[2].val]
+    # Without a dtype, torch.full takes the type of the fill value:
+    # torch.full(size, 7) is an integer tensor and torch.full(size, True) a bool one.
+    if isinstance(val, (bool, np.bool_)):
+        default = np.bool_
+    elif isinstance(val, (int, np.integer)):
+        default = np.int32
     else:
-        raise ValueError(f"unsupported type {type(inputs[2].val)}.")
-    # Core ML `fill` op supports fp16, fp32, i32, bool value
-    # so any integer other than i32 has to be cast to i32
-    if dtype != np.int32 and np.issubdtype(dtype, np.integer):
-        dtype = np.int32
+        default = np.float32
+    dtype = _fill_value_dtype(context, node, inputs, dtype_index=2, default=default)
 
-    val = dtype(inputs[1].val)
-
-    result = _make_fill_op(size, val, node.name)
+    result = _make_fill_op(size, dtype(val), node.name)
     context.add(result)
 
 
@@ -6167,7 +6192,11 @@ def full(context, node):
 def full_like(context, node):
     inputs = _get_inputs(context, node, min_expected=2)
     x = inputs[0]
-    val = inputs[1].val
+    # The result has the type of x unless a dtype is given, whatever the type of the fill value
+    dtype = _fill_value_dtype(
+        context, node, inputs, dtype_index=2, default=nptype_from_builtin(x.dtype)
+    )
+    val = dtype(inputs[1].val)
 
     if is_current_opset_version_compatible_with(target.iOS16):
         result = mb.fill_like(ref_tensor=x, value=val, name=node.name)
@@ -6184,9 +6213,13 @@ def new_full(context, node):
     # from the torch API: torch.full(size, fill_value).
     # But they are basically doing the same thing.
     inputs = _get_inputs(context, node)
+    x = inputs[0]
     size = inputs[1]
-    val = inputs[2].val
-    result = _make_fill_op(size, val, node.name)
+    # The result has the type of x unless a dtype is given, whatever the type of the fill value
+    dtype = _fill_value_dtype(
+        context, node, inputs, dtype_index=3, default=nptype_from_builtin(x.dtype)
+    )
+    result = _make_fill_op(size, dtype(inputs[2].val), node.name)
     context.add(result)
 
 
@@ -7289,8 +7322,12 @@ def zeros(context, node):
     inputs = _get_inputs(context, node, min_expected=1)
     size = inputs[0]
 
-    if len(inputs) > 1 and inputs[1] is not None:
-        dtype = inputs[1].val
+    # TorchScript passes dtype positionally, torch.export passes it as a keyword
+    dtype = inputs[1] if len(inputs) > 1 else None
+    if dtype is None:
+        dtype = _get_kwinputs(context, node, "dtype", default=[None])[0]
+    if dtype is not None:
+        dtype = dtype.val
     else:
         dtype = torch.get_default_dtype()
         assert dtype in (torch.float32, torch.float64)
@@ -7317,12 +7354,17 @@ def zeros(context, node):
 @register_torch_op(torch_alias=["new_empty"])
 def new_zeros(context, node):
     inputs = _get_inputs(context, node)
+    x = inputs[0]
     shape = inputs[1]
+    # The result has the type of x unless a dtype is given
+    dtype = _fill_value_dtype(
+        context, node, inputs, dtype_index=2, default=nptype_from_builtin(x.dtype)
+    )
     if isinstance(shape, list):
         # when the size is dynamic, it is a list of pymil scalar,
         # we need to concat them first to get a shape.
         shape = mb.concat(values=shape, axis=0)
-    context.add(mb.fill(shape=shape, value=0., name=node.name))
+    context.add(mb.fill(shape=shape, value=dtype(0), name=node.name))
 
 
 @register_torch_op
@@ -7331,7 +7373,12 @@ def new_ones(context, node):
     # Use _make_fill_op so float-typed shape inputs (which torch.export sometimes
     # produces) are coerced to int32 automatically.
     inputs = _get_inputs(context, node)
-    result = _make_fill_op(inputs[1], 1.0, node.name)
+    x = inputs[0]
+    # The result has the type of x unless a dtype is given
+    dtype = _fill_value_dtype(
+        context, node, inputs, dtype_index=2, default=nptype_from_builtin(x.dtype)
+    )
+    result = _make_fill_op(inputs[1], dtype(1), node.name)
     context.add(result)
 
 

@@ -5053,6 +5053,83 @@ class TestFull(TorchBaseTest):
             minimum_deployment_target=backend[2],
         )
 
+    @pytest.mark.parametrize(
+        "compute_unit, backend, frontend, op_name",
+        itertools.product(
+            compute_units,
+            backends,
+            frontends,
+            [
+                "full_int_value",
+                "full_int_value_float_dtype",
+                "full_like_int_tensor_float_value",
+                "full_like_float_tensor_int_value",
+                "new_full_int_tensor_float_value",
+                "new_full_float_tensor_int_value",
+                "new_full_int_tensor_float_dtype",
+                "new_zeros_int_tensor",
+                "new_zeros_float_tensor_int_dtype",
+                "new_ones_int_tensor",
+                "new_ones_float_tensor_int_dtype",
+                "zeros_int_dtype",
+            ],
+        ),
+    )
+    def test_fill_ops_dtype(self, compute_unit, backend, frontend, op_name):
+        # A fill op takes its type from dtype when one is given. Otherwise torch.full
+        # takes it from the fill value, and the new_* and *_like ops from the tensor.
+        int_x = torch.arange(6, dtype=torch.int32).reshape(2, 3)
+        float_x = torch.rand(2, 3)
+        fill_op, x = {
+            "full_int_value": (lambda x: torch.full((2, 3), 7), float_x),
+            "full_int_value_float_dtype": (
+                lambda x: torch.full((2, 3), 7, dtype=torch.float32),
+                float_x,
+            ),
+            "full_like_int_tensor_float_value": (lambda x: torch.full_like(x, 7.9), int_x),
+            "full_like_float_tensor_int_value": (lambda x: torch.full_like(x, 7), float_x),
+            "new_full_int_tensor_float_value": (lambda x: x.new_full((2, 3), 7.9), int_x),
+            "new_full_float_tensor_int_value": (lambda x: x.new_full((2, 3), 7), float_x),
+            "new_full_int_tensor_float_dtype": (
+                lambda x: x.new_full((2, 3), 7, dtype=torch.float32),
+                int_x,
+            ),
+            "new_zeros_int_tensor": (lambda x: x.new_zeros((2, 3)), int_x),
+            "new_zeros_float_tensor_int_dtype": (
+                lambda x: x.new_zeros((2, 3), dtype=torch.int32),
+                float_x,
+            ),
+            "new_ones_int_tensor": (lambda x: x.new_ones((2, 3)), int_x),
+            "new_ones_float_tensor_int_dtype": (
+                lambda x: x.new_ones((2, 3), dtype=torch.int32),
+                float_x,
+            ),
+            "zeros_int_dtype": (lambda x: torch.zeros((2, 3), dtype=torch.int64), float_x),
+        }[op_name]
+
+        class FillModel(nn.Module):
+            def forward(self, x):
+                return fill_op(x)
+
+        model = FillModel().eval()
+        out = model(x)
+        res = self.run_compare_torch(
+            [x],
+            model,
+            frontend=frontend,
+            backend=backend,
+            compute_unit=compute_unit,
+            input_as_shape=False,
+            expected_results=out,
+        )
+        # mlprogram preserves output dtype; neuralnetwork always returns float
+        if backend[0] == "mlprogram":
+            prediction = list(res[3].values())[0]
+            is_int = np.issubdtype(prediction.dtype, np.integer)
+            assert is_int == (not out.dtype.is_floating_point), (
+                f"{op_name} returns {out.dtype} in PyTorch, got {prediction.dtype}"
+            )
+
 
 class TestDim(TorchBaseTest):
     @pytest.mark.parametrize(
